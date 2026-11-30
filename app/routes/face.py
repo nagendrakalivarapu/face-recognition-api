@@ -248,6 +248,48 @@ async def register_face(
 
         await image.close()
 
+# ============================================================
+# REPLACE REGISTERED FACE - INTERNAL API ONLY
+# ============================================================
+
+@router.put(
+    "/replace",
+    response_model=FaceRegistrationResponse,
+    dependencies=[Depends(verify_internal_api_key)],
+)
+async def replace_face(
+        student_id: Annotated[str, Form()],
+        image: Annotated[UploadFile, File()],
+):
+    temp_path = None
+
+    try:
+        student_id = validate_student_id(student_id)
+        temp_path = await save_validated_image(image)
+
+        result = await run_in_threadpool(
+            face_service.replace_face,
+            student_id,
+            temp_path,
+        )
+
+        return result
+
+    except HTTPException:
+        raise
+
+    except Exception:
+        logger.exception("Face replacement failed.")
+
+        return {
+            "success": False,
+            "code": "REPLACEMENT_FAILED",
+            "message": "Face replacement failed.",
+        }
+
+    finally:
+        cleanup_temp_file(temp_path)
+        await image.close()
 
 # ============================================================
 # RECOGNIZE FACE

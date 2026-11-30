@@ -9,6 +9,7 @@ from threading import RLock
 import cv2
 import numpy as np
 from insightface.app import FaceAnalysis
+import shutil
 
 logger = logging.getLogger(__name__)
 
@@ -277,6 +278,7 @@ class FaceService:
     # DETECT EXACTLY ONE FACE
     # ============================================================
 
+
     def _get_single_face(self, image_path: str):
 
         image = self._read_image(image_path)
@@ -301,46 +303,87 @@ class FaceService:
             return {
                 "success": False,
                 "code": "LOW_BRIGHTNESS",
-                "message": ("Image is too dark. Please improve the lighting."),
+                "message": "Image is too dark. Please improve the lighting.",
             }
 
         if brightness > self.max_brightness:
             return {
                 "success": False,
                 "code": "HIGH_BRIGHTNESS",
-                "message": ("Image is too bright. Please reduce the lighting."),
+                "message": "Image is too bright. Please reduce the lighting.",
             }
 
-        # Protect model inference against concurrent access.
+        # Run InsightFace detection.
         with self.inference_lock:
             faces = self.face_app.get(image)
 
-        if len(faces) == 0:
+        if not faces:
+            logger.info("Face detection: no faces found.")
+
             return {
                 "success": False,
                 "code": "NO_FACE",
-                "message": ("No face detected. Please move into the camera frame."),
+                "message": "No face detected. Please move into the camera frame.",
             }
 
-        if len(faces) > 1:
-            return {
-                "success": False,
-                "code": "MULTIPLE_FACES",
-                "message": (
-                    "Multiple faces detected. "
-                    "Only one person should be visible "
-                    "in the camera."
-                ),
-            }
+        # Log all raw detections for debugging.
+        detection_details = []
 
-        face = faces[0]
+        valid_faces = []
 
-        detection_score = float(getattr(face, "det_score", 0.0))
+        height, width = image.shape[:2]
 
-        if (
-            not np.isfinite(detection_score)
-            or detection_score < self.min_detection_score
-        ):
+        for face in faces:
+            try:
+                score = float(getattr(face, "det_score", 0.0))
+                bbox = np.asarray(face.bbox, dtype=np.float32)
+
+                if bbox.shape != (4,) or not np.all(np.isfinite(bbox)):
+                    continue
+
+                x1, y1, x2, y2 = bbox
+
+                face_width = x2 - x1
+                face_height = y2 - y1
+
+                detection_details.append({
+                    "score": round(score, 4),
+                    "width": round(float(face_width), 1),
+                    "height": round(float(face_height), 1),
+                })
+
+                # Ignore invalid or low-confidence detections.
+                if not np.isfinite(score):
+                    continue
+
+                if score < self.min_detection_score:
+                    continue
+
+                if face_width <= 0 or face_height <= 0:
+                    continue
+
+                if (
+                        x2 <= 0
+                        or y2 <= 0
+                        or x1 >= width
+                        or y1 >= height
+                ):
+                    continue
+
+                valid_faces.append(face)
+
+            except (AttributeError, TypeError, ValueError):
+                logger.warning("Invalid face detection result ignored.")
+
+        logger.info(
+            "Face detections: raw=%d, valid=%d, details=%s",
+            len(faces),
+            len(valid_faces),
+            detection_details,
+        )
+
+        # No sufficiently confident face.
+        if not valid_faces:
             return {
                 "success": False,
                 "code": "LOW_DETECTION_CONFIDENCE",
@@ -350,25 +393,38 @@ class FaceService:
                 ),
             }
 
-        bbox = np.asarray(face.bbox, dtype=np.float32)
-
-        if bbox.shape != (4,) or not np.all(np.isfinite(bbox)):
+        # Reject multiple credible face detections.
+        if len(valid_faces) > 1:
             return {
                 "success": False,
-                "code": "INVALID_FACE_REGION",
-                "message": "Unable to process the detected face.",
+                "code": "MULTIPLE_FACES",
+                "message": (
+                    "Multiple faces detected. "
+                    "Only one person should be visible in the camera."
+                ),
             }
+
+        face = valid_faces[0]
+
+        detection_score = float(face.det_score)
+
+        bbox = np.asarray(face.bbox, dtype=np.float32)
 
         x1, y1, x2, y2 = bbox.astype(int)
 
         face_width = x2 - x1
         face_height = y2 - y1
 
-        if face_width < self.min_face_size or face_height < self.min_face_size:
+        if (
+                face_width < self.min_face_size
+                or face_height < self.min_face_size
+        ):
             return {
                 "success": False,
                 "code": "FACE_TOO_SMALL",
-                "message": ("Face is too small. Please move closer to the camera."),
+                "message": (
+                    "Face is too small. Please move closer to the camera."
+                ),
             }
 
         face_crop = self._get_face_crop(image, face)
@@ -382,11 +438,16 @@ class FaceService:
 
         blur_score = self._calculate_blur_score(face_crop)
 
-        if not np.isfinite(blur_score) or blur_score < self.min_blur_score:
+        if (
+                not np.isfinite(blur_score)
+                or blur_score < self.min_blur_score
+        ):
             return {
                 "success": False,
                 "code": "BLURRY_IMAGE",
-                "message": ("Image is too blurry. Please hold the camera steady."),
+                "message": (
+                    "Image is too blurry. Please hold the camera steady."
+                ),
             }
 
         return {
@@ -399,6 +460,7 @@ class FaceService:
             "blurScore": blur_score,
             "brightness": brightness,
         }
+
 
     # ============================================================
     # NORMALIZE SINGLE EMBEDDING
@@ -452,8 +514,8 @@ class FaceService:
             return None
 
         if (
-            embeddings.shape[0] < 1
-            or embeddings.shape[0] > self.MAX_REFERENCE_EMBEDDINGS
+                embeddings.shape[0] < 1
+                or embeddings.shape[0] > self.MAX_REFERENCE_EMBEDDINGS
         ):
             return None
 
@@ -595,11 +657,11 @@ class FaceService:
 
         try:
             with tempfile.NamedTemporaryFile(
-                mode="wb",
-                suffix=".npy",
-                prefix=".embedding_",
-                dir=self.embedding_folder,
-                delete=False,
+                    mode="wb",
+                    suffix=".npy",
+                    prefix=".embedding_",
+                    dir=self.embedding_folder,
+                    delete=False,
             ) as temp_file:
                 temp_path = Path(temp_file.name)
 
@@ -648,14 +710,15 @@ class FaceService:
             # Prevent silent overwriting of existing registrations.
             with self.cache_lock:
                 already_registered = (
-                    student_id in self.embedding_cache
-                    or image_destination.exists()
-                    or embedding_destination.exists()
+                        student_id in self.embedding_cache
+                        or image_destination.exists()
+                        or embedding_destination.exists()
                 )
 
             if already_registered:
                 return {
                     "success": False,
+                    "code": "ALREADY_REGISTERED",
                     "studentId": student_id,
                     "message": "Face is already registered for this student.",
                 }
@@ -687,11 +750,11 @@ class FaceService:
             try:
                 # Stage image in the same directory.
                 with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    suffix=".jpg",
-                    prefix=".face_",
-                    dir=self.upload_folder,
-                    delete=False,
+                        mode="wb",
+                        suffix=".jpg",
+                        prefix=".face_",
+                        dir=self.upload_folder,
+                        delete=False,
                 ) as temp_file:
                     image_temp_path = Path(temp_file.name)
 
@@ -701,11 +764,11 @@ class FaceService:
 
                 # Stage embedding in the same directory.
                 with tempfile.NamedTemporaryFile(
-                    mode="wb",
-                    suffix=".npy",
-                    prefix=".embedding_",
-                    dir=self.embedding_folder,
-                    delete=False,
+                        mode="wb",
+                        suffix=".npy",
+                        prefix=".embedding_",
+                        dir=self.embedding_folder,
+                        delete=False,
                 ) as temp_file:
                     embedding_temp_path = Path(temp_file.name)
 
@@ -718,6 +781,7 @@ class FaceService:
                 if image_destination.exists() or embedding_destination.exists():
                     return {
                         "success": False,
+                        "code": "ALREADY_REGISTERED",
                         "studentId": student_id,
                         "message": "Face is already registered for this student.",
                     }
@@ -889,6 +953,363 @@ class FaceService:
                 "brightness": round(float(result["brightness"]), 2),
             },
         }
+
+
+    def replace_face(self, student_id: str, image_path: str):
+        """
+        Replace an existing student's face registration.
+
+        The replacement image and embedding are staged first.
+        Existing files are backed up before either file is replaced.
+        If any operation fails, rollback is attempted independently
+        for the image, embedding, and in-memory cache.
+        """
+
+        try:
+            student_id = self.validate_student_id(student_id)
+        except (TypeError, ValueError):
+            return {
+                "success": False,
+                "code": "INVALID_STUDENT_ID",
+                "message": "Invalid student ID.",
+            }
+
+        with self.registration_lock:
+
+            image_destination = self._get_image_path(student_id)
+            embedding_destination = self._get_embedding_path(student_id)
+
+            # Reject symbolic links and unexpected storage objects.
+            if (
+                    image_destination.is_symlink()
+                    or embedding_destination.is_symlink()
+                    or (
+                    image_destination.exists()
+                    and not image_destination.is_file()
+            )
+                    or (
+                    embedding_destination.exists()
+                    and not embedding_destination.is_file()
+            )
+            ):
+                return {
+                    "success": False,
+                    "code": "UNSAFE_STORAGE",
+                    "message": "Unsafe face registration storage.",
+                }
+
+            # Preserve the existing in-memory embedding.
+            with self.cache_lock:
+                old_cache = self.embedding_cache.get(student_id)
+                old_cache = (
+                    old_cache.copy()
+                    if old_cache is not None
+                    else None
+                )
+
+            has_image = image_destination.is_file()
+            has_embedding = embedding_destination.is_file()
+
+            is_registered = (
+                    old_cache is not None
+                    or has_image
+                    or has_embedding
+            )
+
+            if not is_registered:
+                return {
+                    "success": False,
+                    "code": "FACE_NOT_REGISTERED",
+                    "studentId": student_id,
+                    "message": "No existing face registration was found.",
+                }
+
+            # Generate and validate the replacement embedding.
+            result = self.generate_embedding(image_path)
+
+            if not result["success"]:
+                return result
+
+            success, encoded_image = cv2.imencode(
+                ".jpg",
+                result["image"],
+            )
+
+            if not success:
+                return {
+                    "success": False,
+                    "code": "IMAGE_SAVE_FAILED",
+                    "message": "Failed to encode replacement image.",
+                }
+
+            embedding = result["embedding"]
+
+            temp_paths = []
+
+            image_backup = None
+            embedding_backup = None
+
+            image_committed = False
+            embedding_committed = False
+
+            try:
+                # ----------------------------------------------------
+                # 1. Stage replacement image
+                # ----------------------------------------------------
+
+                with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        suffix=".jpg",
+                        prefix=".replace_face_",
+                        dir=self.upload_folder,
+                        delete=False,
+                ) as temp_file:
+
+                    image_temp = Path(temp_file.name)
+                    temp_paths.append(image_temp)
+
+                    temp_file.write(encoded_image.tobytes())
+                    temp_file.flush()
+                    os.fsync(temp_file.fileno())
+
+                # ----------------------------------------------------
+                # 2. Stage replacement embedding
+                # ----------------------------------------------------
+
+                with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        suffix=".npy",
+                        prefix=".replace_embedding_",
+                        dir=self.embedding_folder,
+                        delete=False,
+                ) as temp_file:
+
+                    embedding_temp = Path(temp_file.name)
+                    temp_paths.append(embedding_temp)
+
+                    np.save(
+                        temp_file,
+                        embedding,
+                        allow_pickle=False,
+                    )
+
+                    temp_file.flush()
+                    os.fsync(temp_file.fileno())
+
+                # ----------------------------------------------------
+                # 3. Back up existing image
+                # ----------------------------------------------------
+
+                if has_image:
+                    with tempfile.NamedTemporaryFile(
+                            prefix=".backup_face_",
+                            dir=self.upload_folder,
+                            delete=False,
+                    ) as backup_file:
+                        image_backup = Path(backup_file.name)
+
+                    temp_paths.append(image_backup)
+
+                    shutil.copy2(
+                        image_destination,
+                        image_backup,
+                    )
+
+                # ----------------------------------------------------
+                # 4. Back up existing embedding
+                # ----------------------------------------------------
+
+                if has_embedding:
+                    with tempfile.NamedTemporaryFile(
+                            prefix=".backup_embedding_",
+                            dir=self.embedding_folder,
+                            delete=False,
+                    ) as backup_file:
+                        embedding_backup = Path(backup_file.name)
+
+                    temp_paths.append(embedding_backup)
+
+                    shutil.copy2(
+                        embedding_destination,
+                        embedding_backup,
+                    )
+
+                # ----------------------------------------------------
+                # 5. Replace image
+                # ----------------------------------------------------
+
+                os.replace(
+                    image_temp,
+                    image_destination,
+                )
+
+                temp_paths.remove(image_temp)
+                image_committed = True
+
+                # ----------------------------------------------------
+                # 6. Replace embedding
+                # ----------------------------------------------------
+
+                os.replace(
+                    embedding_temp,
+                    embedding_destination,
+                )
+
+                temp_paths.remove(embedding_temp)
+                embedding_committed = True
+
+                # ----------------------------------------------------
+                # 7. Update cache only after both files are replaced
+                # ----------------------------------------------------
+
+                self.add_embedding_to_cache(
+                    student_id,
+                    embedding,
+                )
+
+                logger.info(
+                    "Face successfully replaced for student %s.",
+                    student_id,
+                )
+
+                return {
+                    "success": True,
+                    "studentId": student_id,
+                    "message": "Student face replaced successfully.",
+                    "imagePath": str(
+                        image_destination.relative_to(self.base_dir)
+                    ),
+                    "embeddingPath": str(
+                        embedding_destination.relative_to(self.base_dir)
+                    ),
+                    "quality": {
+                        "detectionScore": round(
+                            float(result["detectionScore"]), 4
+                        ),
+                        "faceWidth": int(result["faceWidth"]),
+                        "faceHeight": int(result["faceHeight"]),
+                        "blurScore": round(
+                            float(result["blurScore"]), 2
+                        ),
+                        "brightness": round(
+                            float(result["brightness"]), 2
+                        ),
+                    },
+                }
+
+            except Exception:
+                logger.exception(
+                    "Face replacement failed for student %s.",
+                    student_id,
+                )
+
+                rollback_failed = False
+
+                # ----------------------------------------------------
+                # 8. Independently restore original image
+                # ----------------------------------------------------
+
+                if image_committed:
+                    try:
+                        if image_backup is not None:
+                            os.replace(
+                                image_backup,
+                                image_destination,
+                            )
+                            temp_paths.remove(image_backup)
+                        else:
+                            image_destination.unlink(missing_ok=True)
+
+                    except Exception:
+                        rollback_failed = True
+                        logger.exception(
+                            "Image rollback failed for student %s.",
+                            student_id,
+                        )
+
+                # ----------------------------------------------------
+                # 9. Independently restore original embedding
+                # ----------------------------------------------------
+
+                if embedding_committed:
+                    try:
+                        if embedding_backup is not None:
+                            os.replace(
+                                embedding_backup,
+                                embedding_destination,
+                            )
+                            temp_paths.remove(embedding_backup)
+                        else:
+                            embedding_destination.unlink(missing_ok=True)
+
+                    except Exception:
+                        rollback_failed = True
+                        logger.exception(
+                            "Embedding rollback failed for student %s.",
+                            student_id,
+                        )
+
+                # ----------------------------------------------------
+                # 10. Restore cache independently
+                # ----------------------------------------------------
+
+                try:
+                    with self.cache_lock:
+                        if old_cache is None:
+                            self.embedding_cache.pop(
+                                student_id,
+                                None,
+                            )
+                        else:
+                            self.embedding_cache[student_id] = (
+                                old_cache.copy()
+                            )
+
+                except Exception:
+                    rollback_failed = True
+                    logger.exception(
+                        "Cache rollback failed for student %s.",
+                        student_id,
+                    )
+
+                if rollback_failed:
+                    logger.critical(
+                        "Face replacement rollback was incomplete "
+                        "for student %s. Manual storage verification "
+                        "is required.",
+                        student_id,
+                    )
+
+                return {
+                    "success": False,
+                    "code": (
+                        "ROLLBACK_FAILED"
+                        if rollback_failed
+                        else "REPLACEMENT_FAILED"
+                    ),
+                    "studentId": student_id,
+                    "message": (
+                        "Face replacement failed. "
+                        "Storage rollback requires verification."
+                        if rollback_failed
+                        else "Face replacement failed. Original registration restored."
+                    ),
+                }
+
+            finally:
+                # ----------------------------------------------------
+                # 11. Clean up remaining temporary files
+                # ----------------------------------------------------
+
+                for path in temp_paths:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        logger.warning(
+                            "Unable to remove temporary file: %s",
+                            path,
+                        )
+
 
 
 # ================================================================
