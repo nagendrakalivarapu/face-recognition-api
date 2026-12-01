@@ -798,4 +798,4 @@ If the project needs empty storage directories in Git, use a harmless placeholde
 
 ## License
 
-No license file is included in the repository tree inspected for this README. Add a license if you intend to grant permission for reuse, modification, or distribution.
+No license file is included in the repository tree inspected for this README.
